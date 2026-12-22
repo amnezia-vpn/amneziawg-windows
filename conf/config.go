@@ -55,6 +55,9 @@ type Interface struct {
 	PostDown   string
 	TableOff   bool
 
+	// Opt in to firewall protection for a full tunnel with multiple peers.
+	MultiPeerKillSwitch bool
+
 	JunkPacketCount            uint16
 	JunkPacketMinSize          uint16
 	JunkPacketMaxSize          uint16

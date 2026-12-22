@@ -256,6 +256,7 @@ func FromWgQuick(s string, name string) (*Config, error) {
 	parserState := notInASection
 	conf := Config{Name: name}
 	sawPrivateKey := false
+	sawMultiPeerKillSwitch := false
 	conf.Interface.MTU = 1420
 	var peer *Peer
 	for _, line := range lines {
@@ -448,6 +449,19 @@ func FromWgQuick(s string, name string) (*Config, error) {
 					return nil, err
 				}
 				conf.Interface.TableOff = tableOff
+			case "multipeerkillswitch":
+				if sawMultiPeerKillSwitch {
+					return nil, &ParseError{l18n.Sprintf("Duplicate MultiPeerKillSwitch setting"), key}
+				}
+				sawMultiPeerKillSwitch = true
+				switch strings.ToLower(val) {
+				case "true":
+					conf.Interface.MultiPeerKillSwitch = true
+				case "false":
+					conf.Interface.MultiPeerKillSwitch = false
+				default:
+					return nil, &ParseError{l18n.Sprintf("Expected true or false for MultiPeerKillSwitch"), key}
+				}
 			default:
 				return nil, &ParseError{l18n.Sprintf("Invalid key for [Interface] section"), key}
 			}
@@ -505,6 +519,9 @@ func FromWgQuick(s string, name string) (*Config, error) {
 		}
 	}
 
+	if _, err := conf.ShouldBlockUntunneledTraffic(); err != nil {
+		return nil, err
+	}
 	return &conf, nil
 }
 
@@ -539,6 +556,7 @@ func FromUAPI(reader io.Reader, existingConfig *Config) (*Config, error) {
 			PreDown:                    existingConfig.Interface.PreDown,
 			PostDown:                   existingConfig.Interface.PostDown,
 			TableOff:                   existingConfig.Interface.TableOff,
+			MultiPeerKillSwitch:        existingConfig.Interface.MultiPeerKillSwitch,
 			JunkPacketCount:            existingConfig.Interface.JunkPacketCount,
 			JunkPacketMinSize:          existingConfig.Interface.JunkPacketMinSize,
 			JunkPacketMaxSize:          existingConfig.Interface.JunkPacketMaxSize,
