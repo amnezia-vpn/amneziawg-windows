@@ -63,10 +63,9 @@ func lenTest(t *testing.T, actualO interface{}, expected int) bool {
 	t.Errorf("Wrong length at %s:%d\nactual   %#v\nexpected %#v", fn, line, actual, expected)
 	return false
 }
-func contains(t *testing.T, list, element interface{}) bool {
-	listValue := reflect.ValueOf(list)
-	for i := 0; i < listValue.Len(); i++ {
-		if reflect.DeepEqual(listValue.Index(i).Interface(), element) {
+func contains(t *testing.T, list []IPCidr, element IPCidr) bool {
+	for _, addr := range list {
+		if addr.Cidr == element.Cidr && addr.IP.Equal(element.IP) {
 			return true
 		}
 	}
