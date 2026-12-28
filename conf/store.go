@@ -53,15 +53,20 @@ func ListConfigNames() ([]string, error) {
 	return configs[:i], nil
 }
 
+// LoadFromName keeps conflicting peers in older profiles available for editing and export.
 func LoadFromName(name string) (*Config, error) {
 	configFileDir, err := tunnelConfigurationsDirectory()
 	if err != nil {
 		return nil, err
 	}
-	return LoadFromPath(filepath.Join(configFileDir, name+configFileSuffix))
+	return loadFromPath(filepath.Join(configFileDir, name+configFileSuffix), editStoredPeers)
 }
 
 func LoadFromPath(path string) (*Config, error) {
+	return loadFromPath(path, loadStoredPeers)
+}
+
+func loadFromPath(path string, policy peerPolicy) (*Config, error) {
 	name, err := NameFromPath(path)
 	if err != nil {
 		return nil, err
@@ -75,6 +80,7 @@ func LoadFromPath(path string) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
+		return fromWgQuickWithUnknownEncoding(string(bytes), name, policy)
 	}
 	return FromWgQuickWithUnknownEncoding(string(bytes), name)
 }
@@ -104,13 +110,16 @@ func (config *Config) Save(overwrite bool) error {
 	if !TunnelNameIsValid(config.Name) {
 		return errors.New("Tunnel name is not valid")
 	}
+	text, err := config.ToWgQuickChecked()
+	if err != nil {
+		return err
+	}
 	configFileDir, err := tunnelConfigurationsDirectory()
 	if err != nil {
 		return err
 	}
 	filename := filepath.Join(configFileDir, config.Name+configFileSuffix)
-	bytes := []byte(config.ToWgQuick())
-	bytes, err = dpapi.Encrypt(bytes, config.Name)
+	bytes, err := dpapi.Encrypt([]byte(text), config.Name)
 	if err != nil {
 		return err
 	}

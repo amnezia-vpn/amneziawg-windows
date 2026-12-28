@@ -83,6 +83,8 @@ type Interface struct {
 type Peer struct {
 	PublicKey           Key
 	PresharedKey        Key
+	RelayKey            Key
+	RelayPath           []byte
 	AllowedIPs          []IPCidr
 	Endpoint            Endpoint
 	PersistentKeepalive string // "a", "a-b", or empty/"0"/"off"
@@ -90,6 +92,11 @@ type Peer struct {
 	RxBytes           Bytes
 	TxBytes           Bytes
 	LastHandshakeTime HandshakeTime
+}
+
+// RelayInfo returns the key's presence and the hex path without exposing the key.
+func (p *Peer) RelayInfo() (hasKey bool, path string) {
+	return !p.RelayKey.IsZero(), hex.EncodeToString(p.RelayPath)
 }
 
 func (r *IPCidr) String() string {
@@ -310,5 +317,7 @@ func (conf *Config) Redact() {
 	for i := range conf.Peers {
 		conf.Peers[i].PublicKey = Key{}
 		conf.Peers[i].PresharedKey = Key{}
+		conf.Peers[i].RelayKey = Key{}
+		conf.Peers[i].RelayPath = nil
 	}
 }

@@ -13,12 +13,14 @@ import (
 	"io"
 	"math"
 	"net"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/text/encoding/unicode"
 
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-windows/v3/l18n"
 )
 
@@ -54,6 +56,16 @@ type ParseError struct {
 
 func (e *ParseError) Error() string {
 	return l18n.Sprintf("%s: %q", e.why, e.offender)
+}
+
+// A malformed key line can reach a syntax error before its value is parsed.
+func lineForError(line string) string {
+	for _, field := range []string{"RelayKey", "relay_key"} {
+		if len(line) >= len(field) && strings.EqualFold(line[:len(field)], field) {
+			return field
+		}
+	}
+	return line
 }
 
 func parseIPCidr(s string) (ipcidr *IPCidr, err error) {
@@ -214,6 +226,22 @@ func parseKeyHex(s string) (*Key, error) {
 	return &key, nil
 }
 
+func parseRelayPath(s, field string) ([]byte, error) {
+	if s == "" {
+		return nil, nil
+	}
+	if len(s) <= 2*device.RelayPathMax {
+		if path, err := hex.DecodeString(s); err == nil {
+			return path, nil
+		}
+	}
+	return nil, invalidRelayPath(field)
+}
+
+func invalidRelayPath(field string) *ParseError {
+	return &ParseError{l18n.Sprintf("Expected up to 64 bytes in hexadecimal pairs"), field}
+}
+
 func parseBytesOrStamp(s string) (uint64, error) {
 	b, err := strconv.ParseUint(s, 10, 64)
 	if err != nil {
@@ -248,7 +276,52 @@ func (c *Config) maybeAddPeer(p *Peer) {
 	}
 }
 
+type peerPolicy int
+
+const (
+	requireUniquePeers peerPolicy = iota
+	loadStoredPeers
+	editStoredPeers
+)
+
+func (c *Config) validatePeers(policy peerPolicy) error {
+	seen := make(map[Key]int, len(c.Peers))
+	n := 0
+	for i := range c.Peers {
+		p := &c.Peers[i]
+		if p.PublicKey.IsZero() {
+			return &ParseError{l18n.Sprintf("All peers must have public keys"), l18n.Sprintf("[none specified]")}
+		}
+		if len(p.RelayPath) > device.RelayPathMax {
+			return invalidRelayPath("RelayPath")
+		}
+		if previous, ok := seen[p.PublicKey]; ok {
+			// Older versions could save a peer twice after a second [Interface].
+			// Preserve conflicting sections for editing without combining them.
+			if policy != requireUniquePeers && reflect.DeepEqual(c.Peers[previous], *p) {
+				continue
+			}
+			if policy != editStoredPeers {
+				return &ParseError{l18n.Sprintf("Duplicate peer public key"), fmt.Sprintf("[Peer] #%d", i+1)}
+			}
+		}
+		seen[p.PublicKey] = n
+		if n != i {
+			c.Peers[n] = *p
+		}
+		n++
+	}
+	if n != len(c.Peers) {
+		c.Peers = c.Peers[:n]
+	}
+	return nil
+}
+
 func FromWgQuick(s string, name string) (*Config, error) {
+	return fromWgQuick(s, name, requireUniquePeers)
+}
+
+func fromWgQuick(s string, name string, policy peerPolicy) (*Config, error) {
 	if !TunnelNameIsValid(name) {
 		return nil, &ParseError{l18n.Sprintf("Tunnel name is not valid"), name}
 	}
@@ -270,6 +343,7 @@ func FromWgQuick(s string, name string) (*Config, error) {
 		}
 		if lineLower == "[interface]" {
 			conf.maybeAddPeer(peer)
+			peer = nil
 			parserState = inInterfaceSection
 			continue
 		}
@@ -280,17 +354,18 @@ func FromWgQuick(s string, name string) (*Config, error) {
 			continue
 		}
 		if parserState == notInASection {
-			return nil, &ParseError{l18n.Sprintf("Line must occur in a section"), line}
+			return nil, &ParseError{l18n.Sprintf("Line must occur in a section"), lineForError(line)}
 		}
 		equals := strings.IndexByte(line, '=')
 		if equals < 0 {
-			return nil, &ParseError{l18n.Sprintf("Config key is missing an equals separator"), line}
+			return nil, &ParseError{l18n.Sprintf("Config key is missing an equals separator"), lineForError(line)}
 		}
 		key, val := strings.TrimSpace(lineLower[:equals]), strings.TrimSpace(line[equals+1:])
 		_, allowEmptyHandshake := _specialHandshakeTags[key]
 		_, allowEmptyOptional := _optionalEmptyInterfaceKeys[key]
-		if !allowEmptyHandshake && !allowEmptyOptional && len(val) == 0 {
-			return nil, &ParseError{l18n.Sprintf("Key must have a value"), line}
+		allowEmptyPath := parserState == inPeerSection && key == "relaypath"
+		if len(val) == 0 && !allowEmptyHandshake && !allowEmptyOptional && !allowEmptyPath {
+			return nil, &ParseError{l18n.Sprintf("Key must have a value"), lineForError(line)}
 		}
 		if parserState == inInterfaceSection {
 			switch key {
@@ -465,6 +540,18 @@ func FromWgQuick(s string, name string) (*Config, error) {
 					return nil, err
 				}
 				peer.PresharedKey = *k
+			case "relaykey":
+				k, err := base64.StdEncoding.Strict().DecodeString(val)
+				if err != nil || len(k) != KeyLength || len(val) != base64.StdEncoding.EncodedLen(KeyLength) {
+					return nil, &ParseError{l18n.Sprintf("Expected a 32-byte key in standard Base64"), "RelayKey"}
+				}
+				peer.RelayKey = Key(k)
+			case "relaypath":
+				path, err := parseRelayPath(val, "RelayPath")
+				if err != nil {
+					return nil, err
+				}
+				peer.RelayPath = path
 			case "allowedips":
 				addresses, err := splitList(val)
 				if err != nil {
@@ -499,24 +586,26 @@ func FromWgQuick(s string, name string) (*Config, error) {
 	if !sawPrivateKey {
 		return nil, &ParseError{l18n.Sprintf("An interface must have a private key"), l18n.Sprintf("[none specified]")}
 	}
-	for _, p := range conf.Peers {
-		if p.PublicKey.IsZero() {
-			return nil, &ParseError{l18n.Sprintf("All peers must have public keys"), l18n.Sprintf("[none specified]")}
-		}
+	if err := conf.validatePeers(policy); err != nil {
+		return nil, err
 	}
 
 	return &conf, nil
 }
 
 func FromWgQuickWithUnknownEncoding(s string, name string) (*Config, error) {
-	c, firstErr := FromWgQuick(s, name)
+	return fromWgQuickWithUnknownEncoding(s, name, requireUniquePeers)
+}
+
+func fromWgQuickWithUnknownEncoding(s string, name string, policy peerPolicy) (*Config, error) {
+	c, firstErr := fromWgQuick(s, name, policy)
 	if firstErr == nil {
 		return c, nil
 	}
 	for _, encoding := range unicode.All {
 		decoded, err := encoding.NewDecoder().String(s)
 		if err == nil {
-			c, err := FromWgQuick(decoded, name)
+			c, err := fromWgQuick(decoded, name, policy)
 			if err == nil {
 				return c, nil
 			}
@@ -575,7 +664,7 @@ func FromUAPI(reader io.Reader, existingConfig *Config) (*Config, error) {
 		}
 		equals := strings.IndexByte(line, '=')
 		if equals < 0 {
-			return nil, &ParseError{l18n.Sprintf("Config key is missing an equals separator"), line}
+			return nil, &ParseError{l18n.Sprintf("Config key is missing an equals separator"), lineForError(line)}
 		}
 		key, val := line[:equals], line[equals+1:]
 		switch key {
@@ -590,8 +679,9 @@ func FromUAPI(reader io.Reader, existingConfig *Config) (*Config, error) {
 				return nil, &ParseError{l18n.Sprintf("Error in getting configuration"), val}
 			}
 		}
-		if len(val) == 0 {
-			return nil, &ParseError{l18n.Sprintf("Key must have a value"), line}
+		allowEmptyPath := parserState == inPeerSection && key == "relay_path"
+		if len(val) == 0 && !allowEmptyPath {
+			return nil, &ParseError{l18n.Sprintf("Key must have a value"), lineForError(line)}
 		}
 		if parserState == inInterfaceSection {
 			switch key {
@@ -719,6 +809,18 @@ func FromUAPI(reader io.Reader, existingConfig *Config) (*Config, error) {
 					return nil, err
 				}
 				peer.PresharedKey = *k
+			case "relay_key":
+				k, err := parseKeyHex(val)
+				if err != nil {
+					return nil, &ParseError{l18n.Sprintf("Expected a 32-byte key in hexadecimal"), "relay_key"}
+				}
+				peer.RelayKey = *k
+			case "relay_path":
+				path, err := parseRelayPath(val, key)
+				if err != nil {
+					return nil, err
+				}
+				peer.RelayPath = path
 			case "protocol_version":
 				if val != "1" {
 					return nil, &ParseError{l18n.Sprintf("Protocol version must be 1"), val}
@@ -771,6 +873,9 @@ func FromUAPI(reader io.Reader, existingConfig *Config) (*Config, error) {
 		}
 	}
 	conf.maybeAddPeer(peer)
+	if err := conf.validatePeers(requireUniquePeers); err != nil {
+		return nil, err
+	}
 
 	return &conf, nil
 }
