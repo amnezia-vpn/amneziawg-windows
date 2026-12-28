@@ -8,6 +8,8 @@ package conf
 import (
 	"fmt"
 	"strings"
+
+	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 )
 
 // boolToUAPI converts awg-quick on/off (and 0/1/true/false) to UAPI 1/0.
@@ -31,6 +33,16 @@ func boolFromUAPI(v string) string {
 	}
 }
 
+// ToWgQuickChecked exports a profile that passes the peer checks used on import.
+func (conf *Config) ToWgQuickChecked() (string, error) {
+	if err := conf.validatePeers(requireUniquePeers); err != nil {
+		return "", err
+	}
+	return conf.ToWgQuick(), nil
+}
+
+// ToWgQuick preserves conflicting peers for editing and returns an empty string
+// for oversized relay paths. Use ToWgQuickChecked to report validation errors.
 func (conf *Config) ToWgQuick() string {
 	var output strings.Builder
 	output.WriteString("[Interface]\n")
@@ -155,12 +167,22 @@ func (conf *Config) ToWgQuick() string {
 	}
 
 	for _, peer := range conf.Peers {
+		if len(peer.RelayPath) > device.RelayPathMax {
+			return ""
+		}
 		output.WriteString("\n[Peer]\n")
 
 		output.WriteString(fmt.Sprintf("PublicKey = %s\n", peer.PublicKey.String()))
 
 		if !peer.PresharedKey.IsZero() {
 			output.WriteString(fmt.Sprintf("PresharedKey = %s\n", peer.PresharedKey.String()))
+		}
+
+		if !peer.RelayKey.IsZero() {
+			fmt.Fprintf(&output, "RelayKey = %s\n", peer.RelayKey.String())
+		}
+		if len(peer.RelayPath) != 0 {
+			fmt.Fprintf(&output, "RelayPath = %x\n", peer.RelayPath)
 		}
 
 		if len(peer.AllowedIPs) > 0 {
@@ -182,7 +204,10 @@ func (conf *Config) ToWgQuick() string {
 	return output.String()
 }
 
-func (conf *Config) ToUAPI() (uapi string, dnsErr error) {
+func (conf *Config) ToUAPI() (string, error) {
+	if err := conf.validatePeers(requireUniquePeers); err != nil {
+		return "", err
+	}
 	var output strings.Builder
 	output.WriteString(fmt.Sprintf("private_key=%s\n", conf.Interface.PrivateKey.HexString()))
 
@@ -277,11 +302,17 @@ func (conf *Config) ToUAPI() (uapi string, dnsErr error) {
 			output.WriteString(fmt.Sprintf("preshared_key=%s\n", peer.PresharedKey.HexString()))
 		}
 
+		if !peer.RelayKey.IsZero() {
+			fmt.Fprintf(&output, "relay_key=%s\n", peer.RelayKey.HexString())
+		}
+		if len(peer.RelayPath) != 0 {
+			fmt.Fprintf(&output, "relay_path=%x\n", peer.RelayPath)
+		}
+
 		if !peer.Endpoint.IsEmpty() {
-			var resolvedIP string
-			resolvedIP, dnsErr = resolveHostname(peer.Endpoint.Host)
-			if dnsErr != nil {
-				return
+			resolvedIP, err := resolveHostname(peer.Endpoint.Host)
+			if err != nil {
+				return "", err
 			}
 			resolvedEndpoint := Endpoint{resolvedIP, peer.Endpoint.Port}
 			output.WriteString(fmt.Sprintf("endpoint=%s\n", resolvedEndpoint.String()))
